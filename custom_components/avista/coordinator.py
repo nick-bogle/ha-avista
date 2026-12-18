@@ -148,7 +148,6 @@ class AvistaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reads = await self._async_get_reads(measurement, None)
             cost_sum = 0.0
             consumption_sum = 0.0
-            last_stats_time = None
         else:
             reads = await self._async_get_reads(
                 measurement, last_stat[consumption_statistic_id][0]["start"]
@@ -156,52 +155,25 @@ class AvistaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not reads:
                 _LOGGER.debug("No recent %s data. Skipping update", measurement)
                 return
-            start = reads[0].start_time
-            # Usually a statistic already exists at start; if not, fall back to
-            # scanning from there so the running sum still resumes correctly.
-            stats: dict[str, list[Any]] = {}
-            for end in (start + timedelta(seconds=1), None):
-                stats = await get_instance(self.hass).async_add_executor_job(
-                    statistics_during_period,
-                    self.hass,
-                    start,
-                    end,
-                    {cost_statistic_id, consumption_statistic_id},
-                    "hour",
-                    None,
-                    {"sum"},
-                )
-                if stats:
-                    break
-
-            if not stats.get(consumption_statistic_id):
-                # A previous statistic exists but its sum is unreadable, so
-                # there is nothing to continue from. Writing this window would
-                # restart the sum at zero underneath the existing series and
-                # corrupt it, so leave the data alone and retry next cycle.
+            sums = await self._async_sums_before(
+                reads[0].start_time, cost_statistic_id, consumption_statistic_id
+            )
+            if sums is None:
+                # Writing this window would restart the sum at zero underneath
+                # the existing series, so leave the data alone and retry next cycle.
                 _LOGGER.warning(
-                    "Found no prior sum for %s at %s; skipping this update to"
+                    "Found no prior sum for %s before %s; skipping this update to"
                     " avoid rewriting existing statistics",
                     consumption_statistic_id,
-                    start,
+                    reads[0].start_time,
                 )
                 return
-
-            def _safe_get_sum(records: list[Any]) -> float:
-                if records and "sum" in records[0]:
-                    return float(records[0]["sum"])
-                return 0.0
-
-            cost_sum = _safe_get_sum(stats.get(cost_statistic_id, []))
-            consumption_sum = _safe_get_sum(stats.get(consumption_statistic_id, []))
-            last_stats_time = stats[consumption_statistic_id][0]["start"]
+            cost_sum, consumption_sum = sums
 
         cost_statistics: list[StatisticData] = []
         consumption_statistics: list[StatisticData] = []
         for read in reads:
             start = read.start_time
-            if last_stats_time is not None and start.timestamp() <= last_stats_time:
-                continue
             cost_state = max(0.0, read.cost or 0.0)
             consumption_state = max(0.0, read.consumption or 0.0)
             cost_sum += cost_state
@@ -221,38 +193,77 @@ class AvistaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass, consumption_metadata, consumption_statistics
         )
 
+    async def _async_sums_before(
+        self, start: datetime, cost_statistic_id: str, consumption_statistic_id: str
+    ) -> tuple[float, float] | None:
+        """Return the cost and consumption sums of the last statistics before start.
+
+        (0, 0) when nothing is stored before start; None when a statistic is but
+        its sum is unreadable.
+        """
+        ids = {cost_statistic_id, consumption_statistic_id}
+        # Looking back two days finds the last row of the previous day, whether
+        # that day is stored hourly or as one daily row.
+        stats: dict[str, list[Any]] = {}
+        for since in (start - timedelta(days=2), dt_util.utc_from_timestamp(0)):
+            stats = await get_instance(self.hass).async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                since,
+                start,
+                ids,
+                "hour",
+                None,
+                {"sum"},
+            )
+            if stats.get(consumption_statistic_id):
+                break
+        else:
+            return 0.0, 0.0
+
+        consumption = stats[consumption_statistic_id][-1].get("sum")
+        if consumption is None:
+            return None
+        cost_rows = stats.get(cost_statistic_id)
+        cost = cost_rows[-1].get("sum") if cost_rows else None
+        return float(cost or 0.0), float(consumption)
+
     async def _async_get_reads(
         self, measurement: str, start_time: float | None
     ) -> list[CostRead]:
         """Get reads for the range, localized and ready for statistics.
 
-        Read at two resolutions: hourly for the recent HOURLY_DAYS, daily for
-        everything older. Hourly costs one request per day and Avista answers in
-        about four seconds, so an hourly backfill of real history cannot finish
-        inside Home Assistant's setup timeout, while daily covers 32 days per
-        request.
+        The first run backfills up to DAILY_BACKFILL_DAYS: hourly for the recent
+        HOURLY_DAYS, daily for everything older. Hourly costs one request per day
+        and Avista answers in about four seconds, so an hourly backfill of real
+        history cannot finish inside Home Assistant's setup timeout, while daily
+        covers 32 days per request.
 
-        On the first run this backfills up to DAILY_BACKFILL_DAYS; afterwards it
-        re-reads from REFETCH_DAYS before the last statistic, since utilities
-        revise readings after the fact.
+        Later runs re-read hourly from REFETCH_DAYS before the last statistic,
+        since utilities revise readings after the fact.
         """
         tz = await dt_util.async_get_time_zone(self.api.utility.timezone())
         end = dt_util.now(tz)
         floor = end - timedelta(days=DAILY_BACKFILL_DAYS)
         if start_time is None:
             start = floor
+            # Split on a local midnight so the two resolutions cannot both
+            # describe the same hour and double count into the sum.
+            hourly_start = (end - timedelta(days=HOURLY_DAYS)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
         else:
+            # Start on a local midnight so the window replaces whole days. Daily reads
+            # here would overwrite only the midnight row of a day stored hourly
+            # and leave its other 23 rows behind.
             start = max(
-                datetime.fromtimestamp(start_time, tz=tz)
-                - timedelta(days=REFETCH_DAYS),
+                (
+                    datetime.fromtimestamp(start_time, tz=tz)
+                    - timedelta(days=REFETCH_DAYS)
+                ).replace(hour=0, minute=0, second=0, microsecond=0),
                 floor,
             )
-
-        # Split on a local midnight so the two resolutions cannot both describe
-        # the same hour and double count into the sum.
-        hourly_start = (end - timedelta(days=HOURLY_DAYS)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
+            hourly_start = start
 
         reads: list[CostRead] = []
         if start < hourly_start:
@@ -297,11 +308,12 @@ class AvistaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         anchor = start.astimezone(tz).replace(
             hour=12, minute=0, second=0, microsecond=0
         )
-        while anchor < end:
-            anchor += timedelta(days=stride)
+        # Begin with start's own day, because Avista returns the day a request's end falls on.
+        while True:
             anchors.append(min(anchor, end))
-        if not anchors:
-            anchors = [end]
+            if anchor >= end:
+                break
+            anchor += timedelta(days=stride)
 
         results = await asyncio.gather(*(fetch(a) for a in anchors))
 
